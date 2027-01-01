@@ -1,0 +1,35 @@
+# build context 只需要 perception/ 底下的程式碼。其餘一律排除——
+# context 越小，CI 每次建置要傳給 docker daemon 的東西就越少。
+
+.git
+.gitignore
+CLAUDE.md
+README.md
+LICENSE
+proto/
+datasets/
+weights/
+
+# 產碼已在版控內（perception/rpc/lpss_pb2*.py），build 不需要 protoc
+
+**/__pycache__/
+**/*.pyc
+
+# 測試與訓練腳本不在執行路徑上。留著只會讓映像變大，
+# 而且 tools/ 的產出內嵌現場影像，不該有機會被打包進映像。
+perception/tests/
+perception/tools/
+perception/train/
+
+# 現場資訊的第二道防線。這些本來就被 .gitignore 擋著不會出現在 repo，
+# 但 build context 取的是**工作目錄**不是 git 索引——本機有這些檔案時
+# 會被一起打包進去。
+cameras.json
+*.local.md
+*.local.json
+*.local.yaml
+site.yaml
+.env
+perception/calib/*.yaml
+perception/recordings/
+*.mp4

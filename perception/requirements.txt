@@ -1,0 +1,79 @@
+# LPSS 感知層（Python，跑在 GPU Server）
+#
+# ── 這份清單是給開發機建 venv 用的，不是執行期的真相 ──────────────
+# **執行期的真相是 repo 根目錄的 `Dockerfile`。** 映像不讀這個檔案：
+# 基底 `ultralytics/ultralytics`（digest 釘死）已含 ultralytics / torch /
+# opencv / numpy / PyYAML，Dockerfile 只在 build 階段補裝下面「映像補裝」
+# 那五個。
+#
+# 改版本時**兩邊要一起改**。不一致的症狀是「本機測得過、進容器才紅」，
+# 在容器裡跑 pytest 才擋得住這件事。
+#
+# 模型權重在本機下載後掛入容器，不在 build 階段抓。
+# ────────────────────────────────────────────────────────────
+
+# ── 基底映像已含，開發機要自己裝 ──────────────────────────────
+# 版本不釘死：這幾個由基底映像決定（現行 ultralytics 8.4.118 /
+# torch 2.11.0+cu128 / Python 3.12.3），開發機只需要能跑測試。
+#
+# **不要為了 paddle 把 numpy 降到 <2.0** —— 映像上是 2.x，降下去會讓
+# 本機與容器的行為分岔。離線轉檔要另開 venv，見最下方。
+ultralytics>=8.4          # 車牌偵測（AGPL-3.0 的來源，見 CLAUDE.md 授權邊界）
+opencv-python>=4.10       # 解碼、影像處理、疊圖、JPEG 編碼
+numpy>=2.0
+PyYAML>=6.0               # 讀 site.yaml 校正檔
+
+# ── 映像補裝的五個，版本必須與 Dockerfile 完全一致 ──────────────
+#
+# **開發機裝 CPU 版 `onnxruntime`，映像裝 `onnxruntime-gpu`，版本同為 1.26.0。**
+# 同一個環境裡不可以兩個都裝 —— 載入哪一個會變成看 import 順序，
+# 那是最難查的一種問題。
+#
+# 1.26.0 被兩件事夾死（GPU 架構 sm_120、基底 CUDA 12.8）：
+#   1.22.0  CUDA provider 起得來但沒有 sm_120 kernel -> 退去 JIT，59,767 ms/幀
+#   1.28.0  要 CUDA 13，wheel 建不起來 -> 靜靜退回 CPU，139 ms/幀
+# 挑錯版本**不會讓服務起不來**，只會慢一個數量級而沒有錯誤訊息。
+# 模型也要以 opset 17 匯出，opset 12 在 1.22／1.26 都載不起來。
+onnxruntime==1.26.0
+grpcio==1.83.0
+supervision==0.30.0       # 疊圖；元件持有跨幀狀態，每支攝影機各一份
+lap==0.5.13               # 追蹤的指派求解，缺了會「偵測得到、追蹤不到」且無錯誤訊息
+
+# gRPC 的 IDP JWT 驗證（rpc/auth.py）。RS256 驗簽需要 cryptography ——
+# 缺它時 PyJWT 只在第一次驗證時 ImportError，不是安裝期錯誤，所以兩個都釘。
+PyJWT==2.10.1
+cryptography==46.0.3
+
+# 多物件追蹤（AGPL-3.0，與本 repo 相同）。
+#
+# **釘 22.0.0，而且不可以讀 `boxmot.__version__` 去查版本。**
+# 22.0.0 的 wheel 裡 `__init__.py` 仍寫著 "19.0.0"（上游漏改），照它釘會裝到
+# API 完全不同的版本：19 沒有 `boxmot.trackers.registry`，而 `create_tracker`
+# 與 `get_tracker_config` 都在那裡面。症狀是映像建得起來、服務也起得來，
+# 但 `CameraThread.__init__` 第一行 ModuleNotFoundError，攝影機執行緒開機即死。
+# 查版本用：python -c "from importlib.metadata import version; print(version('boxmot'))"
+boxmot==22.0.0
+
+# ── 測試 ─────────────────────────────────────────────────
+# 要在容器裡跑（基底與清單必須與 Dockerfile 一致）—— 平台差異只有 Linux 測得出來。
+pytest>=8.0
+
+# ── 尚未納入映像 ──────────────────────────────────────────
+# `capture/pyav_source.py` 直接 `import av`，但 Dockerfile 沒有裝 PyAV。
+# 那條新擷取管線目前只有 tools/capture_spike.py 與 tools/detect_sweep.py 在跑，
+# main.py 還沒接。**要接線前，這一項與 Dockerfile 必須一起補上。**
+#
+#   av>=13.0
+
+# ── 不要裝進這個環境 ──────────────────────────────────────
+# `paddlepaddle` / `paddleocr`：程式碼裡零 import。
+#
+# 執行期只需要 onnxruntime —— 車輛偵測（PP-YOLOE+）與字元辨識都走 ONNX。
+# **不要為了偵測而裝 paddlepaddle-gpu**：它與 torch 對同一組 CUDA 套件
+# （nccl / cusparselt / cudnn）釘死不同版本，同時裝會讓 torch 掛在
+# 「undefined symbol: ncclCommShrink」，而車牌模型還需要 ultralytics → torch。
+#
+# 只有**離線把 PP-YOLOE+ 轉成 ONNX** 時需要 paddle，而且要
+# paddle 2.6.x 配 paddle2onnx 1.2.x（3.x 的 PIR 讀不了 2.6 匯出的模型），
+# 並且要在 Linux 容器的獨立 venv 裡做 —— PaddleDetection 的依賴會把 numpy
+# 降到 <2.0，弄壞這個環境。

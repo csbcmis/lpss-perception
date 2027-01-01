@@ -1,0 +1,372 @@
+// LPSS 車牌安防系統 — 三端共用介面定義
+//
+// 兩個服務，方向相反：
+//   PerceptionService  由 Python（GPU Server）實作，C# LPSS.Realtime 訂閱
+//   AlertService       由 C# LPSS.Realtime 實作，WPF / MAUI / LPSS.Web 訂閱
+//
+// 約定：
+//   * 所有時戳為 UTC epoch 毫秒（int64）。多機融合靠時戳對齊，
+//     GPU Server 與所有攝影機必須對同一個 NTP 源，否則融合出的位置是錯的。
+//   * 地面座標 ground_x / ground_y 單位為公尺，原點與軸向定義在
+//     perception/calib 的場地參考檔，所有攝影機共用同一組。
+//   * 影像不放進高頻 message。全景圖只帶 ref，需要時另外呼叫 GetSnapshot 拉。
+//     唯一例外是 Alert 內的車牌裁切圖（數十 KB），警衛需要立刻看到。
+
+syntax = "proto3";
+
+package lpss.v1;
+
+option csharp_namespace = "LPSS.Contracts";
+
+// ── 共用 ──────────────────────────────────────────────
+
+// 車種。對應 COCO class 2/3/5/7，其餘一律 UNKNOWN。
+enum VehicleClass {
+  VEHICLE_CLASS_UNKNOWN = 0;
+  VEHICLE_CLASS_CAR = 1;
+  VEHICLE_CLASS_MOTORCYCLE = 2;
+  VEHICLE_CLASS_BUS = 3;
+  VEHICLE_CLASS_TRUCK = 4;
+}
+
+// 訂閱者身分。用於伺服端記錄連線來源與斷線診斷。
+message ClientInfo {
+  string client_id = 1;      // 呼叫端自訂，需在部署中唯一（例：guard-post-1）
+  string client_kind = 2;    // realtime / guard / mobile / web
+  string version = 3;
+}
+
+// ── PerceptionService（Python 實作）─────────────────────
+
+// 融合後的地面軌跡單點更新。客戶端自行累積成軌跡，
+// 剛連線時先呼叫 GetActiveTracks 取得現有狀態再接串流。
+message GroundTrack {
+  // 融合層指派的全域 ID。跨攝影機接續成功時沿用同一個 ID；
+  // 視野空隙中斷開則會產生新 ID，只有讀到車牌的車輛能重新縫合。
+  uint64 global_track_id = 1;
+
+  double ground_x = 2;         // 公尺
+  double ground_y = 3;         // 公尺
+  double speed_mps = 4;        // 地面座標上的瞬時速度
+  double heading_deg = 5;      // 0 = +Y 軸方向，順時針遞增
+
+  VehicleClass vehicle_class = 6;
+
+  // 這一刻仍看得到該車的攝影機。長度 >= 2 表示重疊區，
+  // 是驗證 homography 是否對齊的關鍵訊號。
+  repeated string source_cameras = 7;
+
+  // 已綁定的車牌。尚未讀到時為空字串。
+  string plate = 8;
+
+  int64 first_seen_ms = 9;
+  int64 updated_ms = 10;
+
+  // 該軌跡是否已離開所有攝影機視野。收到 true 後客戶端可清除。
+  bool lost = 11;
+}
+
+// 單次讀牌事件。同一台車在通過 ALPR 位期間會產生多筆，
+// 由 C# 端依信心值與字元像素高決定採用哪一筆。
+message PlateRead {
+  string camera_id = 1;
+  uint64 local_track_id = 2;    // 該攝影機自己的 ByteTrack ID
+  uint64 global_track_id = 3;   // 融合層對應的全域 ID，未對上時為 0
+
+  string plate = 4;             // 正規化後（大寫、去分隔符、I→1、O→0）
+  string raw_text = 5;          // OCR 原始輸出，供事後分析誤判來源
+  double confidence = 6;        // 0.0 ~ 1.0
+  bool format_ok = 7;           // 是否符合已知台灣車牌格式
+
+  // 車牌字元高度（像素），用於判斷影像解析度是否足夠。
+  double char_height_px = 8;
+
+  // **車輛**在原始畫面中的位置（像素）。
+  // 這裡曾經註解成「車牌」，是錯的 —— 來源是 VehicleObservation.box，
+  // 也就是車輛偵測框。照錯註解畫框會框到整台車而不是牌面。
+  int32 box_x1 = 9;
+  int32 box_y1 = 10;
+  int32 box_x2 = 11;
+  int32 box_y2 = 12;
+
+  int64 captured_ms = 13;
+  string snapshot_ref = 14;     // 供 GetSnapshot 取回當時全景圖
+  bytes plate_crop_jpeg = 15;   // 車牌裁切圖，數 KB
+
+  // 多幀投票統計。**業務層的信心閘門靠這兩欄**，少了它們就只能看單一結果，
+  // 無法分辨「讀得很穩」與「每幀都在跳」。
+  //
+  // 同一軌跡可能有多種讀值，單幀信心值無法反映跨幀的一致性。
+  double agreement = 16;        // 投票一致率 0.0 ~ 1.0
+  uint32 sample_count = 17;     // 投票樣本數
+
+  // **車牌**在原始畫面中的位置（像素），與 box_* 同一個座標系。
+  //
+  // 業務層用它在全景圖上標出牌面並拉引線到放大的車牌裁切圖。只有車輛框
+  // 的話，引線只能從整台車拉出來 —— 畫面上有多台車、或大車佔滿半個畫面時，
+  // 警衛看不出系統在指哪一面牌，而那正是這張佐證圖要回答的問題。
+  //
+  // 感知層本來就算得出來（worker._find_plate 就是靠它裁圖），先前只是沒送。
+  // 沒有偵測到車牌時四個值都是 0。
+  int32 plate_box_x1 = 18;
+  int32 plate_box_y1 = 19;
+  int32 plate_box_x2 = 20;
+  int32 plate_box_y2 = 21;
+
+  // 車輛全身裁切圖與車種（2026-08-21 加，ReID 資料收集）。
+  //
+  // 跨鏡頭追蹤已終止（幾何限制），但車牌本身是免費的跨鏡身分標籤：
+  // 業務層把這張圖連同車牌、攝影機、時間存起來，同一車牌先後出現在
+  // 兩支就是一對不用人工標的跨鏡正樣本 —— 將來改架設後，這批資料
+  // 直接是車輛 ReID 的訓練與評估集。
+  //
+  // 與 plate_crop_jpeg 取自**同一筆最佳樣本**（同源不變式，
+  // 見 char_height_px 的教訓）。沒有投票結果時為空 bytes。
+  bytes vehicle_crop_jpeg = 22;
+
+  // 可讀性 0.0 ~ 1.0，越高越可信（2026-09-07 加）。由 OCR 解碼內部訊號
+  // （逐字元最低機率、top1-top2 差、熵、blank 機率）套邏輯回歸而得，
+  // 不是 confidence 的別名 —— confidence 是平均值，對「模型自信地猜錯」
+  // 沒有鑑別力。**optional：未設定＝感知層沒算**（舊版、或辨識器沒有
+  // read_text_detailed），業務層以 has 判斷、視為未知放行；設定了的 0.0 是
+  // 合法分數（極度不可讀）。不要拿合法分數當 sentinel（外部審查 2026-09-07）。
+  optional double readability = 24;
+  // OCR 的第二選擇：把某一位換成該時間步的次高字元後的完整牌號（已正規化），
+  // 業務層拿去查車證庫 —— 讀值查無證、第二選擇卻查得到，幾乎一定是誤讀。
+  repeated string plate_alternatives = 25;
+  // 算出 readability 的權重版本（alpr/readability.MODEL_VERSION）。權重換過就
+  // 分不出歷史分數是哪一版算的，重擬合時要按版本切資料。沒算時為空。
+  string readability_model = 26;
+  // 車種名稱（汽車／機車／巴士／貨車），來源是感知層全系統唯一一份的
+  // VEHICLE_CLASS_NAMES —— 與 log 用同一組字，才對得起來。
+  string vehicle_class = 23;
+}
+
+message SubscribeRequest {
+  ClientInfo client = 1;
+  // 只訂閱指定攝影機。留空表示全部。
+  repeated string camera_ids = 2;
+}
+
+message SnapshotRequest {
+  string snapshot_ref = 1;
+}
+
+message SnapshotReply {
+  bool found = 1;
+  bytes jpeg = 2;
+  string camera_id = 3;
+  int64 captured_ms = 4;
+}
+
+message ActiveTracksRequest {
+  ClientInfo client = 1;
+}
+
+message ActiveTracksReply {
+  repeated GroundTrack tracks = 1;
+  int64 as_of_ms = 2;
+}
+
+// 影像座標的一點。
+message ImagePoint {
+  double x = 1;
+  double y = 2;
+}
+
+// 一支攝影機的**操作性設定**，由業務層推送。
+//
+// 只放「管理者會在管理端改、改完要立刻生效」的項目。連線資訊（URL、帳密）
+// 不走這裡 —— 那是開機用的，留在掛載的設定檔，也不該在網路上流動。
+//
+// 業務層的攝影機主檔是這些值的單一真相。開機時感知層
+// 從 cameras.json 取得同一份值，本 RPC 只負責讓變更立即生效而不必重啟。
+message CameraSettings {
+  string camera_id = 1;
+
+  // 是否跑車牌偵測與 OCR。追蹤用的攝影機拍不到牌面，跑那兩段只是搶 GPU。
+  bool reads_plates = 2;
+
+  // 關注區域的多邊形頂點（影像座標，順逆時針皆可）。
+  //
+  // **空的表示不過濾，不是表示排除全部。** 設定漏掉時多收幾台車看得出來
+  // （HUD 的 outside-roi 是 0），漏車看不出來。
+  repeated ImagePoint region = 3;
+
+  // region 頂點所在的解析度。實際影像不同時等比換算 ——
+  // 不換算會靜默偏移，而那種錯誤在畫面上完全看不出來。
+  int32 region_width = 4;
+  int32 region_height = 5;
+}
+
+message ApplySettingsRequest {
+  ClientInfo client = 1;
+  repeated CameraSettings cameras = 2;
+}
+
+message ApplySettingsReply {
+  // 實際套用的攝影機
+  repeated string applied = 1;
+  // 感知層沒有這些攝影機。**要明講不要靜默忽略** ——
+  // 主檔改了名稱而感知層還是舊設定時，症狀會是「設定存了但沒作用」。
+  repeated string unknown = 2;
+  // 被拒絕的設定與原因（例如多邊形點數不足）
+  repeated string rejected = 3;
+}
+
+
+// 單支攝影機的處理狀態。管理端健康頁與掉流告警都讀這個。
+message CameraHealth {
+  string camera_id = 1;
+  bool connected = 2;
+  double fps = 3;                  // 實際處理幀率，非來源幀率
+  double source_fps = 4;
+  int64 last_frame_ms = 5;
+  uint64 dropped_frames = 6;
+  double inference_ms = 7;         // 單幀推論耗時
+  bool alpr_enabled = 8;
+  bool calibrated = 9;             // 是否已載入 homography
+  string last_error = 10;
+}
+
+message HealthRequest {}
+
+message HealthReply {
+  repeated CameraHealth cameras = 1;
+  int64 server_time_ms = 2;        // 供客戶端偵測時鐘偏移
+  string model_name = 3;
+  string alpr_name = 4;
+}
+
+// 某車種在統計窗內的軌跡數。
+message TrafficClassCount {
+  // 車種中文名（汽車／機車／巴士／貨車），與 PlateRead.vehicle_class
+  // 同一來源（VEHICLE_CLASS_NAMES）—— 與 log 用同一組字，才對得起來。
+  string vehicle_class = 1;
+  int32 tracks = 2;
+}
+
+// 每支攝影機每 60 秒的軌跡普查（2026-08-25 加）。
+//
+// **以軌跡為單位、不需要讀到牌** —— 這是「偵測到幾台車」的唯一資料來源。
+// 讀牌事件（PlateRead）只涵蓋讀得出車牌的車次，兩者的差就是
+// 「偵測到但讀不到牌」的缺口，用來評估哪支攝影機該調鏡頭、
+// 以及將來 ReID 值不值得做的分母。先前這個數字只存在 log 的
+// 車種普查那一行，業務層拿不到。
+message TrafficStat {
+  string camera_id = 1;
+  int64 window_start_ms = 2;   // 統計窗起點（UTC epoch 毫秒）
+  int32 window_seconds = 3;    // 實際窗長（約 60，迴圈忙碌時可能略長）
+  int32 total_tracks = 4;      // 窗內看到的軌跡數
+  repeated TrafficClassCount classes = 5;
+}
+
+service PerceptionService {
+  // 融合後地面軌跡串流
+  rpc SubscribeGroundTracks(SubscribeRequest) returns (stream GroundTrack);
+
+  // 讀牌事件串流
+  rpc SubscribePlateReads(SubscribeRequest) returns (stream PlateRead);
+
+  // 目前所有存活軌跡的快照，供客戶端接上串流前補齊狀態
+  rpc GetActiveTracks(ActiveTracksRequest) returns (ActiveTracksReply);
+
+  // 取回指定 ref 的全景圖
+  rpc GetSnapshot(SnapshotRequest) returns (SnapshotReply);
+
+  // 各攝影機健康狀態
+  rpc GetHealth(HealthRequest) returns (HealthReply);
+
+  // 套用業務層推來的攝影機操作性設定（讀牌開關、關注區域），立即生效不必重啟。
+  //
+  // 方向看起來與其他 RPC 相反（這裡是業務層送資料進來），但連線方向不變：
+  // 業務層仍是 client。用既有連線比另開一條設定通道簡單。
+  rpc ApplyCameraSettings(ApplySettingsRequest) returns (ApplySettingsReply);
+
+  // 每支攝影機每 60 秒的軌跡普查串流（偵測到幾台車，不需讀到牌）。
+  // 感知層本來就在算這個數字（log 的車種普查行），這裡只是多推一路。
+  rpc SubscribeTrafficStats(SubscribeRequest) returns (stream TrafficStat);
+}
+
+// ── AlertService（C# LPSS.Realtime 實作）────────────────
+
+enum AlertReason {
+  ALERT_REASON_UNSPECIFIED = 0;
+  ALERT_REASON_NOT_REGISTERED = 1;   // 車牌不在公司資料庫（查無車證）
+  ALERT_REASON_PLATE_UNREADABLE = 2; // 通過 ALPR 位但完全讀不到牌
+  ALERT_REASON_WRONG_WAY = 3;        // 逆向（保留）
+  ALERT_REASON_EXPIRED = 4;          // 車證已過期
+}
+
+enum AlertState {
+  ALERT_STATE_UNSPECIFIED = 0;
+  ALERT_STATE_ACTIVE = 1;        // 車輛仍在追蹤中
+  ALERT_STATE_ACKNOWLEDGED = 2;  // 警衛已按下確認
+  ALERT_STATE_CLEARED = 3;       // 車輛離開所有視野
+}
+
+message Alert {
+  string alert_id = 1;           // C# 端產生的 GUID
+  uint64 global_track_id = 2;
+
+  string plate = 3;              // 讀不到時為空字串
+  AlertReason reason = 4;
+  AlertState state = 5;
+
+  VehicleClass vehicle_class = 6;
+
+  double ground_x = 7;
+  double ground_y = 8;
+  double speed_mps = 9;
+  double heading_deg = 10;
+
+  // 預估抵達攔截點的秒數。負值表示已通過攔截點或方向不朝向攔截點。
+  double eta_to_checkpoint_sec = 11;
+
+  bytes plate_crop_jpeg = 12;    // 警衛要立刻核對，直接帶
+  string snapshot_ref = 13;      // 全景圖，要看整車再拉
+
+  int64 raised_ms = 14;
+  int64 updated_ms = 15;
+
+  // ── 2026-08-26 加（崗哨端 LPSS.Guard 用）───────────────
+  // ground_x/y、speed、heading、eta 隨地面座標移除恆為 0，欄位保留不刪
+  //（與 global_track_id 同一先例：不動既有欄位號）。
+  string camera_id = 16;             // 感知層攝影機代號（如 CAM1）
+  bytes vehicle_crop_jpeg = 17;      // 車輛全身裁切，警衛遠遠就能對車型車色
+  string certificate_type = 18;      // 車證過期時的原車證類別；查無車證時為空
+  string certificate_expiry = 19;    // 過期日 yyyy-MM-dd；查無車證時為空
+
+  // 合成佐證圖（全景＋框出牌面＋引線＋放大車牌＋車證資訊）——
+  // 與異常紀錄頁存檔的是同一份 bytes，不另外編碼。
+  // 快照過期或合成失敗時為空，崗哨端退回用上面兩張裁切。
+  bytes evidence_jpeg = 20;
+}
+
+message AcknowledgeRequest {
+  ClientInfo client = 1;
+  string alert_id = 2;
+  string note = 3;               // 警衛回填處置結果
+}
+
+message AcknowledgeReply {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message SubscribeAlertsRequest {
+  ClientInfo client = 1;
+  // 連線時是否補送目前仍 ACTIVE 的警報。崗哨端重啟後需要。
+  bool replay_active = 2;
+}
+
+service AlertService {
+  // 警報串流。低頻、只在狀態變化時發送。
+  rpc SubscribeAlerts(SubscribeAlertsRequest) returns (stream Alert);
+
+  // 警衛確認處置
+  rpc AcknowledgeAlert(AcknowledgeRequest) returns (AcknowledgeReply);
+
+  // 轉發感知層健康狀態，讓客戶端不必直接連 GPU Server
+  rpc GetHealth(HealthRequest) returns (HealthReply);
+}

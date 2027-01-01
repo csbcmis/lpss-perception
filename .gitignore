@@ -1,0 +1,44 @@
+# ── 機密：這個 repo 是 AGPL 公開的，以下絕不可進版控 ──────────────
+# 誤 commit 一次就永久留在 git 歷史，得重寫歷史才清得掉。
+
+# 現場連線資訊
+cameras.json
+*.local.md
+*.local.json
+.env
+
+# 校正參數會洩漏場地布局
+perception/calib/*.yaml
+!perception/calib/*.example.yaml
+
+# tools/calib_marker.py 的產出內嵌攝影機畫面與空拍圖。
+# 正常會輸出到 repo 之外，這行是手滑時的第二道防線。
+calib-marker*.html
+
+# 現場影像
+perception/recordings/
+*.mp4
+*.dat
+
+# ── 大檔 ──────────────────────────────────────────────────
+# 模型權重（AGPL + CC BY 署名義務，另行散布）
+weights/
+*.pt
+*.onnx
+*.pdmodel
+*.pdiparams
+
+# 資料集（509 MB；ATTRIBUTION.md 是授權義務，必須進版控）
+datasets/*
+!datasets/ATTRIBUTION.md
+
+# ── 產出物 ────────────────────────────────────────────────
+*_result.csv
+alpr_bench_result.csv
+runs/
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
